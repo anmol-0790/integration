@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>VComply — My Profile</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 560px; margin: 60px auto; color: #1a1a2e; }
+  .card { border: 1px solid #e2e2ea; border-radius: 10px; padding: 28px; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p.sub { color: #6b6b7b; margin-top: 0; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 20px; font-size: 13px; font-weight: 600; }
+  .badge.inactive { background: #f4e9e9; color: #a13b3b; }
+  .badge.active { background: #e6f6ec; color: #1b8a4a; }
+  button { background: #4A154B; color: white; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #3a1039; }
+  button:disabled { background: #c9c9d4; cursor: not-allowed; }
+  button.danger { background: #a13b3b; }
+  button.danger:hover:not(:disabled) { background: #8a2f2f; }
+  .row { display: flex; align-items: center; justify-content: space-between; margin-top: 20px; gap: 12px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .notice { margin-top: 14px; font-size: 13px; color: #a13b3b; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>My Slack Connection</h1>
+    <p class="sub">User: <strong id="userName">user_101</strong></p>
+
+    <div class="row">
+      <span id="statusBadge" class="badge inactive">Not Linked</span>
+      <div class="actions">
+        <button id="connectBtn">Connect My Slack</button>
+        <button id="disconnectBtn" class="danger" style="display:none;">Disconnect Slack</button>
+      </div>
+    </div>
+
+    <p id="notice" class="notice"></p>
+
+    <div id="notifyRow" class="row" style="display:none;">
+      <span style="font-size:14px; color:#6b6b7b;">Test the integration</span>
+      <button id="notifyBtn">Send Test Notification</button>
+    </div>
+    <p id="notifyResult" style="margin-top:10px; font-size:13px;"></p>
+  </div>
+
+<script>
+  const params = new URLSearchParams(window.location.search);
+  const userId = params.get('userId') || 'user_101';
+  document.getElementById('userName').textContent = userId;
+
+  const statusBadge = document.getElementById('statusBadge');
+  const connectBtn = document.getElementById('connectBtn');
+  const disconnectBtn = document.getElementById('disconnectBtn');
+  const notice = document.getElementById('notice');
+  const notifyRow = document.getElementById('notifyRow');
+  const notifyBtn = document.getElementById('notifyBtn');
+  const notifyResult = document.getElementById('notifyResult');
+
+  let slackLinked = false;
+
+  async function refreshStatus() {
+    const res = await fetch(`/api/user/${userId}/status`);
+    const data = await res.json();
+    slackLinked = !!data.slackLinked;
+
+    if (data.slackLinked) {
+      statusBadge.textContent = 'Slack Connected';
+      statusBadge.className = 'badge active';
+      connectBtn.textContent = 'Reconnect Slack';
+      connectBtn.disabled = !data.orgSlackEnabled;
+      disconnectBtn.style.display = 'inline-block';
+      notice.style.color = '#1b8a4a';
+      notice.textContent = data.slackEmail ? `Linked as ${data.slackEmail}` : '';
+      notifyRow.style.display = data.orgSlackEnabled ? 'flex' : 'none';
+      if (!data.orgSlackEnabled) {
+        notice.style.color = '#a13b3b';
+        notice.textContent = 'Slack is disabled for your organization. You can disconnect your account.';
+      }
+    } else if (!data.orgSlackEnabled) {
+      // PHASE 1 not done yet -> disable button per spec.
+      statusBadge.textContent = 'Not Linked';
+      statusBadge.className = 'badge inactive';
+      connectBtn.textContent = 'Connect My Slack';
+      connectBtn.disabled = true;
+      disconnectBtn.style.display = 'none';
+      notice.style.color = '#a13b3b';
+      notice.textContent = 'Please contact your administrator to enable Slack.';
+      notifyRow.style.display = 'none';
+    } else {
+      statusBadge.textContent = 'Not Linked';
+      statusBadge.className = 'badge inactive';
+      connectBtn.textContent = 'Connect My Slack';
+      connectBtn.disabled = false;
+      disconnectBtn.style.display = 'none';
+      notice.textContent = '';
+      notifyRow.style.display = 'none';
+    }
+  }
+
+  connectBtn.addEventListener('click', () => {
+    const action = slackLinked ? 'reconnect' : 'connect';
+    window.location.href = `/api/user/${userId}/${action}`;
+  });
+
+  disconnectBtn.addEventListener('click', async () => {
+    if (!confirm('Disconnect your Slack account from VComply?')) return;
+
+    disconnectBtn.disabled = true;
+    try {
+      const res = await fetch(`/api/user/${userId}/disconnect`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        notice.style.color = '#a13b3b';
+        notice.textContent = data.error || 'Failed to disconnect Slack.';
+        return;
+      }
+      notifyResult.textContent = '';
+      notice.style.color = '#1b8a4a';
+      notice.textContent = 'Slack disconnected.';
+      await refreshStatus();
+    } catch (err) {
+      notice.style.color = '#a13b3b';
+      notice.textContent = 'Network error disconnecting Slack.';
+    } finally {
+      disconnectBtn.disabled = false;
+    }
+  });
+
+  notifyBtn.addEventListener('click', async () => {
+    notifyBtn.disabled = true;
+    notifyResult.style.color = '#6b6b7b';
+    notifyResult.textContent = 'Sending...';
+
+    try {
+      const res = await fetch(`/api/user/${userId}/notification`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+      const data = await res.json();
+
+      if (res.ok && data.success) {
+        notifyResult.style.color = '#1b8a4a';
+        notifyResult.textContent = '✓ Sent! Check your Slack DMs.';
+      } else {
+        notifyResult.style.color = '#a13b3b';
+        notifyResult.textContent = `✗ ${data.error || 'Failed to send notification.'}`;
+      }
+    } catch (err) {
+      notifyResult.style.color = '#a13b3b';
+      notifyResult.textContent = '✗ Network error sending notification.';
+    } finally {
+      notifyBtn.disabled = false;
+    }
+  });
+
+  if (params.get('linked') === 'true') {
+    notice.style.color = '#1b8a4a';
+    notice.textContent = 'Slack linked! Check your Slack DMs for a welcome message.';
+  }
+
+  refreshStatus();
+</script>
+</body>
+</html>

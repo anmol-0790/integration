@@ -1,0 +1,18 @@
+{
+  "name": "vcomply-slack-poc",
+  "version": "0.1.0",
+  "description": "POC: Two-tier Slack OAuth integration (Root/Admin workspace install + Regular user identity mapping) for VComply.",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "sails-lift": "sails lift"
+  },
+  "dependencies": {
+    "sails": "^1.5.0",
+    "axios": "^1.6.0",
+    "dotenv": "^16.4.0",
+    "express": "^4.19.0",
+    "express-session": "^1.18.0",
+    "pg": "^8.11.5"
+  }
+}

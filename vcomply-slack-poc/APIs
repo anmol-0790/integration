@@ -1,0 +1,48 @@
+BASE=http://localhost:4300
+
+# Login (admin for org APIs; any user for user APIs)
+TOKEN="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJfaWQiOiI2YTUzMTg0NmY4MDZkMDlkMjA5YWU1ZjgiLCJ1c2VyIjp7ImlkIjoyMDI1OSwibmFtZSI6IktleSBBZG1pbiAtIE1hcmsgU2ltcHNvbiIsImVtYWlsIjoia2V5YWRtaW5AcmVwbHlsb29wLmNvbSIsIm9yZ2FuaXNhdGlvbl9pZCI6Mzc3MSwia2V5QWRtaW4iOnRydWUsImFkbWluIjp0cnVlLCJtYW5hZ2VyIjp0cnVlLCJ1c2VyIjp0cnVlLCJicm93c2VyX2ZpbmdlcnByaW50Ijo1NTc4MTc0OTQsInRpbWV6b25lIjoiQXNpYS9GYW1hZ3VzdGEiLCJjcmVhdGVkX3V0YyI6MTc4MzgzMDU5OCwic3RhZ2UiOiJhd3MtdWF0IiwidWlkIjoiQ0xIT0dSWFZJWiJ9LCJpYXQiOjE3ODY1OTk3MDgsImV4cCI6MTc4NjY4NjEwOH0.z2QWjuUlGqSoHMBcLpt-NEpi3dNHBZrcq3t2x3D1zxE"
+
+# 1. Status
+curl -s -X GET "https://localhost:4300/api/v1/shared/slack/org/status" \
+  -H "token: $TOKEN"
+
+# 2. Connect  (optional: ?redirectPath=/settings/integrations)
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/org/connect" \
+  -H "token: $TOKEN"
+# open data.authUrl in browser → Slack OAuth
+
+# 3. Reconnect
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/org/reconnect" \
+  -H "token: $TOKEN"
+
+# 4. Disconnect
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/org/disconnect" \
+  -H "token: $TOKEN"
+
+# 5. Callback (Slack hits this — no token)
+curl -s -X GET "https://localhost:4300/api/v1/shared/slack/org/callback?code=CODE&state=STATE"
+
+# 6. Status
+curl -s -X GET "https://localhost:4300/api/v1/shared/slack/user/status" \
+  -H "token: $TOKEN"
+
+# 7. Connect
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/user/connect" \
+  -H "token: $TOKEN"
+# open data.authUrl in browser → Slack OAuth
+
+# 8. Reconnect
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/user/reconnect" \
+  -H "token: $TOKEN"
+
+# 9. Disconnect
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/user/disconnect" \
+  -H "token: $TOKEN"
+
+# 10. Callback (Slack hits this — no token)
+curl -s -X GET "https://localhost:4300/api/v1/shared/slack/user/callback?code=CODE&state=STATE"
+
+# 11. Test notification
+curl -s -X POST "https://localhost:4300/api/v1/shared/slack/user/notification" \
+  -H "token: $TOKEN"

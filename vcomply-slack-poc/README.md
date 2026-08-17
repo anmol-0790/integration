@@ -4,11 +4,15 @@ A working proof of concept for a **two-tier Slack authentication flow**,
 now backed by Postgres instead of in-memory mocks, plus a functional
 Block Kit notification feature.
 
-1. **Root/Admin** installs the app into the workspace once (Bot Scopes) →
-   persisted to `organizations`.
-2. **Regular users** individually link their own Slack identity afterward
+1. **Flow A (VComply-first):** Root/Admin installs from the VComply
+   dashboard (Bot Scopes) → persisted to `organizations` with
+   `is_authenticated = true`.
+2. **Flow B (Slack-first):** Admin installs from Slack, then signs into
+   VComply to bind the workspace. Pending rows start as
+   `is_authenticated = false` until login completes.
+3. **Regular users** individually link their own Slack identity afterward
    (User Scopes / Sign-in with Slack) → persisted onto `users`.
-3. Either side can trigger a **"Send Test Notification"** — a realistic
+4. Either side can trigger a **"Send Test Notification"** — a realistic
    Block Kit "Policy Review Required" card — sent via the org's bot token
    to that user's linked Slack account.
 
@@ -33,14 +37,18 @@ db/seed.sql                              Sample org_001 / user_101 / user_102 ro
 db/pool.js                               Shared pg Pool (reads DATABASE_URL)
 db/migrate.js                            Convenience runner: node db/migrate.js [--seed]
 
-api/services/OrganizationRepository.js   PHASE 1 data access (parameterized queries only)
+api/services/OrganizationRepository.js   PHASE 1 + Flow B pending-install data access
 api/services/UserRepository.js           PHASE 2 data access (parameterized queries only)
 api/services/SlackService.js             Slack API calls + Block Kit builder
-api/controllers/SlackAuthController.js   6 OAuth handlers + sendTestNotification
+api/services/SlackSigning.js             Signed slack_link_state for Flow B
+api/controllers/SlackAuthController.js   Flow A + Flow B + Phase 2 + notifications
 
-config/routes.js                         Route table incl. POST /api/user/:userId/notification
-public/admin-dashboard.html              Phase 1 UI
+config/routes.js                         Route table incl. Flow B + notification
+public/admin-dashboard.html              Phase 1 / Flow A UI
 public/user-profile.html                 Phase 2 UI + "Send Test Notification" button
+public/vcomply-login.html                Flow B mock VComply login
+public/slack-install-pending.html        Browser landing after Slack-first install
+public/slack-linked.html                 "Successfully Linked!" + slack:// deep link
 app.js                                   Standalone Express runner for local testing
 ```
 
@@ -48,7 +56,8 @@ app.js                                   Standalone Express runner for local tes
 
 | State | Column | Scope | Written in |
 |---|---|---|---|
-| **Bot token** (`xoxb-...`) | `organizations.bot_access_token` | One per workspace, shared org-wide | `OrganizationRepository.upsertSlackInstall` / cleared by `clearSlackInstall` |
+| **Bot token** (`xoxb-...`) | `organizations.bot_access_token` | One per workspace, shared org-wide | `upsertSlackInstall` (Flow A) / `upsertPendingSlackInstall` (Flow B) / cleared by `clearSlackInstall` |
+| **Pending vs linked** | `organizations.is_authenticated` | `FALSE` until a VComply org is bound (Flow B only) | `authenticatePendingInstall` sets `TRUE` and enables Slack on the real org |
 | **User identity link** | `users.slack_user_id` / `slack_email` | One per VComply user, `UNIQUE` constrained | `UserRepository.linkSlackIdentity` / cleared by `unlinkSlackIdentity` |
 
 ## API reference
@@ -82,6 +91,7 @@ No hyphens in API paths. OAuth **callbacks** stay at `/auth/slack/admin/callback
 {
   "orgId": "org_001",
   "slackEnabled": false,
+  "isAuthenticated": true,
   "slackTeamName": null
 }
 ```
@@ -90,6 +100,7 @@ No hyphens in API paths. OAuth **callbacks** stay at `/auth/slack/admin/callback
 {
   "orgId": "org_001",
   "slackEnabled": true,
+  "isAuthenticated": true,
   "slackTeamName": "vcomply"
 }
 ```
@@ -197,7 +208,60 @@ Called by Slack after admin consent. Not invoked by the UI directly.
 
 **Success `302`:** `/admin-dashboard.html?orgId=org_001&connected=true`
 
-**Errors:** `400` / `500` plain text (`Missing code or state`, `Invalid or expired OAuth state`, install failure)
+**Errors:** `400` / `500` plain text (`Missing code`, `Invalid or expired OAuth state`, install failure)
+
+If Slack hits this callback **without** a matching dashboard OAuth `state`
+(install from Slack itself), the same route runs **Flow B** instead:
+pending org row + welcome DM + redirect to `slack-install-pending.html`.
+
+---
+
+### Flow B — link account (Slack DM button)
+
+`GET /auth/slack/link-account?team_id=T0123&user_id=U0123`
+
+Stashes `team_id` + Slack `user_id` in the session (and a signed
+`slack_link_state` query param), then redirects to `VCOMPLY_LOGIN_URL`
+(default: `/vcomply-login.html`).
+
+**Success `302`:** VComply login page
+
+**Errors:** `400` missing params · `404` no Slack install for that team · `500`
+
+---
+
+### Flow B — VComply login (POC mock)
+
+`POST /auth/vcomply/login`
+
+**Body:**
+```json
+{ "email": "anmol@acme.com", "password": "any", "slack_link_state": "..." }
+```
+
+Looks up the VComply user by email, sets `req.session.vcomplyUserId` /
+`vcomplyOrgId`. In production, replace this with real VComply auth and
+call `completeLink` after login.
+
+**Success `200`:** `{ "success": true, "redirect": "/auth/slack/complete-link?..." }`
+
+**Errors:** `400` / `401` / `500`
+
+---
+
+### Flow B — complete link
+
+`GET /auth/slack/complete-link?slack_link_state=...`
+
+Requires a logged-in VComply session **and** pending Slack context.
+Binds `vcomply_org_id` onto the pending workspace row, sets
+`is_authenticated = true` / `slack_enabled = true`, writes the admin's
+`slack_user_id`, then redirects to the success page and fires a
+background Block Kit compliance reminder to the installer's DM.
+
+**Success `302`:** `/slack-linked.html?teamId=T0123&orgId=org_001&userId=user_101`
+
+**Errors:** `400` no pending link · `401` not logged in · `409` workspace/user already bound · `500`
 
 ---
 
@@ -396,6 +460,15 @@ If `users` already exists in your real VComply schema, skip the
 `ALTER TABLE users ADD COLUMN IF NOT EXISTS ...` statements plus the
 index — they're idempotent and safe to run against a populated table.
 
+For Flow B on an existing `organizations` table, run:
+
+```sql
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_authenticated BOOLEAN NOT NULL DEFAULT TRUE;
+```
+
+Existing VComply orgs default to `TRUE` so Flow A is unchanged. Slack-first
+pending rows are inserted with `is_authenticated = FALSE`.
+
 ## Running it locally
 
 ```bash
@@ -404,8 +477,30 @@ node app.js
 ```
 
 Then open:
-- `http://localhost:1337/admin-dashboard.html?orgId=org_001`
+- `http://localhost:1337/admin-dashboard.html?orgId=org_001` (Flow A)
 - `http://localhost:1337/user-profile.html?userId=user_101`
+- Install the app from Slack itself to exercise Flow B (same OAuth redirect URL)
+
+### Testing Flow B (Slack-first)
+
+1. In the Slack app settings, keep **Redirect URL**
+   `http://localhost:1337/auth/slack/admin/callback` (same as Flow A).
+2. Install the app from Slack (App Directory / "Install to Workspace"),
+   **not** from the VComply admin dashboard. There is no OAuth `state`.
+3. Callback writes `organizations` with `id = pending_<teamId>`,
+   `is_authenticated = false`, and the bot token. Browser lands on
+   `slack-install-pending.html`. Installer gets a DM with
+   **Connect & Authenticate with VComply**.
+4. Button hits `/auth/slack/link-account?team_id=...&user_id=...`, then
+   mock login at `/vcomply-login.html` (`anmol@acme.com` + any password).
+5. After login, `/auth/slack/complete-link` merges the pending row onto
+   `org_001`, sets `is_authenticated = true`, links `user_101.slack_user_id`,
+   shows **Successfully Linked!** with a `slack://` deep link, and DMs a
+   Block Kit policy reminder.
+
+Flow A is unchanged: dashboard Connect still uses session `state` and
+`upsertSlackInstall` directly onto `org_001`. If a pending Flow B row
+exists for the same team, Flow A deletes that placeholder first.
 
 ## Running it inside your real Sails app
 
@@ -427,6 +522,13 @@ queries, the repositories are written so the swap is mechanical: each
 exported function's inputs/outputs stay the same, only the query body
 changes from `pool.query(...)` to `Organization.findOne(...)` /
 `Organization.updateOne(...)`.
+
+In production VComply, replace `POST /auth/vcomply/login` with real
+session/JWT auth. After login, set `req.session.vcomplyUserId` +
+`req.session.vcomplyOrgId` (or equivalent) and redirect to
+`GET /auth/slack/complete-link`. Point `VCOMPLY_LOGIN_URL` at the real
+login page; `/auth/slack/link-account` already appends a signed
+`slack_link_state` query param for cross-domain return.
 
 ## Testing the notification feature end-to-end
 

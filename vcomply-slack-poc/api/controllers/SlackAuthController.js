@@ -5,12 +5,19 @@
  * Postgres (via OrganizationRepository / UserRepository) instead of the
  * original in-memory MockDB.
  *
- *   PHASE 1 (Root/Admin, workspace-level, one-time):
+ *   PHASE 1 / FLOW A (Root/Admin, started from VComply dashboard):
  *     GET  /api/org/:orgId/status               -> getOrgStatus
  *     GET  /api/org/:orgId/connect              -> connectOrg
  *     GET  /api/org/:orgId/reconnect            -> reconnectOrg
  *     POST /api/org/:orgId/disconnect           -> disconnectOrg
  *     GET  /auth/slack/admin/callback           -> adminCallback
+ *
+ *   FLOW B (Slack-first install, then VComply login to bind):
+ *     GET  /auth/slack/admin/callback           -> adminCallback (no OAuth state)
+ *     POST /slack/events                        -> slackEvents (app_home_opened)
+ *     GET  /auth/slack/link-account             -> linkAccount
+ *     POST /auth/vcomply/login                  -> vcomplyLogin   (POC mock)
+ *     GET  /auth/slack/complete-link            -> completeLink
  *
  *   PHASE 2 (Regular user, identity-level, per-person):
  *     GET  /api/user/:userId/status             -> getUserStatus
@@ -20,14 +27,16 @@
  *     GET  /auth/slack/user/callback            -> userCallback
  *
  *   NOTIFICATIONS:
- *     POST /api/user/:userId/notification -> sendTestNotification
+ *     POST /notifications/send -> sendNotification
  *
  * NOTE ON SESSIONS: this POC simulates "who is logged into VComply" via
  * a `?userId=` query param / body field instead of building real
  * VComply session auth. In production, swap `req.query.userId` /
  * `req.body.userId` for `req.session.userId` (or whatever your
  * session/JWT middleware provides) and never trust a client-supplied
- * userId for actions that write data.
+ * userId for actions that write data. Flow B's completeLink already
+ * reads `req.session.vcomplyUserId` / `req.session.vcomplyOrgId` —
+ * wire those from real VComply auth after login.
  * =========================================================================
  */
 
@@ -35,6 +44,12 @@ const crypto = require('crypto');
 const OrganizationRepository = require('../services/OrganizationRepository');
 const UserRepository = require('../services/UserRepository');
 const SlackService = require('../services/SlackService');
+const SlackSigning = require('../services/SlackSigning');
+
+const APP_BASE_URL = process.env.APP_BASE_URL || 'http://localhost:1337';
+
+// Avoid spamming the authorize DM on every app_home_opened.
+const authorizeDmSent = new Set();
 
 async function startAdminOAuth(req, res, mode) {
   const orgId = req.params.orgId;
@@ -92,6 +107,107 @@ async function startUserOAuth(req, res, mode) {
   }
 }
 
+function vcomplyLoginUrl(signedState) {
+  const raw = process.env.VCOMPLY_LOGIN_URL || `${APP_BASE_URL}/vcomply-login.html`;
+  const url = new URL(raw, APP_BASE_URL);
+  if (signedState) url.searchParams.set('slack_link_state', signedState);
+  return url.toString();
+}
+
+function readPendingSlackLink(req) {
+  if (req.session && req.session.slackLinkPending) {
+    return req.session.slackLinkPending;
+  }
+  const signed = (req.query && req.query.slack_link_state)
+    || (req.body && req.body.slack_link_state);
+  const parsed = SlackSigning.parseLinkState(signed);
+  if (!parsed) return null;
+  return { teamId: parsed.slackTeamId, slackUserId: parsed.slackUserId };
+}
+
+function fireLinkSuccessNotification({ botAccessToken, slackUserId, orgName }) {
+  const blocks = SlackService.buildPolicyReviewNotification({
+    policyTitle: 'Data Retention Policy v3.2',
+    description: `Your ${orgName || 'organization'} is now linked to Slack. This is a test reminder to prove the data bridge is live.`,
+    dueDate: 'August 20, 2026',
+    actionUrl: `${APP_BASE_URL}/policies/data-retention-v3-2`
+  });
+
+  Promise.resolve()
+    .then(() => SlackService.sendBlockMessage(botAccessToken, slackUserId, {
+      text: 'Policy Review Required: Data Retention Policy v3.2',
+      blocks
+    }))
+    .catch((err) => {
+      console.error('[completeLink] test notification failed:', err.message);
+    });
+}
+
+/**
+ * Immediately after a Slack install/open: DM the installer AND publish
+ * App Home with "Connect & Authenticate with VComply". Failures here
+ * must not fail the OAuth/install itself.
+ */
+async function sendInstallAuthorizePrompts(botAccessToken, { slackUserId, teamId, teamName }) {
+  if (!botAccessToken || !slackUserId || !teamId) {
+    console.warn('[sendInstallAuthorizePrompts] skipped — missing token, user, or team', {
+      hasToken: !!botAccessToken,
+      slackUserId,
+      teamId
+    });
+    return;
+  }
+
+  try {
+    await SlackService.sendAuthorizeMessage(botAccessToken, { slackUserId, teamId, teamName });
+    authorizeDmSent.add(`${teamId}:${slackUserId}`);
+    console.log(`[sendInstallAuthorizePrompts] authorize DM sent to ${slackUserId}`);
+  } catch (dmErr) {
+    console.error('[sendInstallAuthorizePrompts] authorize DM failed:', dmErr.message);
+  }
+
+  try {
+    await SlackService.publishAuthorizeAppHome(botAccessToken, slackUserId, { teamId, teamName });
+    console.log(`[sendInstallAuthorizePrompts] App Home published for ${slackUserId}`);
+  } catch (homeErr) {
+    console.error('[sendInstallAuthorizePrompts] App Home publish failed:', homeErr.message);
+  }
+}
+
+/**
+ * FLOW B Step 1+2: Slack-initiated OAuth (no dashboard session). Persist
+ * team + bot token as an unauthenticated pending org, then send the
+ * authorize DM + App Home card to the installer.
+ */
+async function handleSlackFirstInstall(req, res, code) {
+  try {
+    const { botAccessToken, teamId, teamName, installerUserId } =
+      await SlackService.exchangeCodeForBotToken(code);
+
+    const pending = await OrganizationRepository.upsertPendingSlackInstall({
+      slackTeamId: teamId,
+      slackTeamName: teamName,
+      botAccessToken
+    });
+
+    await sendInstallAuthorizePrompts(botAccessToken, {
+      slackUserId: installerUserId,
+      teamId,
+      teamName: teamName || (pending && pending.slack_team_name)
+    });
+
+    const qs = new URLSearchParams({
+      team: teamName || teamId,
+      teamId,
+      pending: pending && pending.is_authenticated ? 'false' : 'true'
+    });
+    return res.redirect(`/slack-install-pending.html?${qs.toString()}`);
+  } catch (err) {
+    console.error('[handleSlackFirstInstall] Slack install failed:', err.message);
+    return res.status(500).send('Failed to complete Slack workspace installation.');
+  }
+}
+
 module.exports = {
 
   // =======================================================================
@@ -105,6 +221,7 @@ module.exports = {
       return res.json({
         orgId: org.id,
         slackEnabled: org.slack_enabled,
+        isAuthenticated: org.is_authenticated !== false,
         slackTeamName: org.slack_team_name || null
       });
     } catch (err) {
@@ -133,21 +250,26 @@ module.exports = {
     if (error) {
       return res.status(400).send(`Slack authorization was denied or failed: ${error}`);
     }
-    if (!code || !state) {
-      return res.status(400).send('Missing code or state on admin callback');
+    if (!code) {
+      return res.status(400).send('Missing code on admin callback');
     }
 
-    const stashed = req.session.slackAdminOAuth;
-    if (!stashed || stashed.state !== state) {
-      return res.status(400).send('Invalid or expired OAuth state');
+    const stashed = req.session && req.session.slackAdminOAuth;
+    const isFlowA = !!(stashed && state && stashed.state === state);
+
+    // Slack-initiated install (Add to Slack / Install from Slack) often
+    // has no state, or a state we did not create. Treat that as Flow B
+    // and still send the authorize DM — do not 400.
+    if (!isFlowA) {
+      return handleSlackFirstInstall(req, res, code);
     }
+
     delete req.session.slackAdminOAuth;
-
     const { orgId, adminUserId } = stashed;
 
     try {
       // Exchange temporary code for the workspace BOT token.
-      const { botAccessToken, teamId, teamName } =
+      const { botAccessToken, teamId, teamName, installerUserId } =
         await SlackService.exchangeCodeForBotToken(code);
 
       // ---- THIS IS THE ROOT TOKEN WRITE PATH (Postgres upsert) --------
@@ -158,6 +280,19 @@ module.exports = {
         installedByUserId: adminUserId
       });
       // --------------------------------------------------------------------
+
+      // Same Connect & Authenticate DM as Flow B, so opening Slack after
+      // a dashboard install still shows the button (App Home is easy to miss).
+      let slackUserId = installerUserId;
+      if (!slackUserId && adminUserId) {
+        const admin = await UserRepository.findById(adminUserId);
+        if (admin && admin.slack_user_id) slackUserId = admin.slack_user_id;
+      }
+      await sendInstallAuthorizePrompts(botAccessToken, {
+        slackUserId,
+        teamId,
+        teamName
+      });
 
       return res.redirect(`/admin-dashboard.html?orgId=${orgId}&connected=true`);
     } catch (err) {
@@ -202,6 +337,181 @@ module.exports = {
     } catch (err) {
       console.error('[disconnectOrg] failed:', err.message);
       return res.status(500).json({ success: false, error: 'Failed to disconnect Slack for this organization.' });
+    }
+  },
+
+  // =======================================================================
+  // FLOW B — send Connect & Authenticate DM to a specific Slack user (POC)
+  // GET /auth/slack/send-connect?team_id=T...&user_id=U...
+  // =======================================================================
+  sendConnectPrompt: async function (req, res) {
+    const teamId = req.query.team_id;
+    const slackUserId = req.query.user_id;
+    if (!teamId || !slackUserId) {
+      return res.status(400).send('Missing team_id or user_id');
+    }
+
+    try {
+      const org = await OrganizationRepository.findBySlackTeamId(teamId);
+      if (!org || !org.bot_access_token) {
+        return res.status(404).send('No Slack installation found for this workspace.');
+      }
+
+      const alreadyLinked = await UserRepository.findBySlackUserId(slackUserId);
+      if (alreadyLinked) {
+        return res.status(409).send(
+          `Slack user ${slackUserId} is already linked to ${alreadyLinked.id}. Unlink first to retest Connect.`
+        );
+      }
+
+      await sendInstallAuthorizePrompts(org.bot_access_token, {
+        slackUserId,
+        teamId,
+        teamName: org.slack_team_name
+      });
+
+      return res.send(
+        `Connect & Authenticate DM sent to ${slackUserId}. Check that user's Slack DMs with VComply Integration.`
+      );
+    } catch (err) {
+      console.error('[sendConnectPrompt] failed:', err.message);
+      return res.status(500).send('Failed to send Connect & Authenticate message.');
+    }
+  },
+
+  // =======================================================================
+  // FLOW B — Slack-first: button in welcome DM → stash context → VComply login
+  // GET /auth/slack/link-account?team_id=T...&user_id=U...
+  // =======================================================================
+  linkAccount: async function (req, res) {
+    const teamId = req.query.team_id;
+    const slackUserId = req.query.user_id;
+    if (!teamId || !slackUserId) {
+      return res.status(400).send('Missing team_id or user_id');
+    }
+
+    try {
+      const org = await OrganizationRepository.findBySlackTeamId(teamId);
+      if (!org || !org.bot_access_token) {
+        return res.status(404).send('No Slack installation found for this workspace. Install the VComply app in Slack first.');
+      }
+
+      req.session.slackLinkPending = { teamId, slackUserId };
+      const signedState = SlackSigning.createLinkState({ slackUserId, slackTeamId: teamId });
+      return res.redirect(vcomplyLoginUrl(signedState));
+    } catch (err) {
+      console.error('[linkAccount] failed:', err.message);
+      return res.status(500).send('Failed to start VComply account linking.');
+    }
+  },
+
+  // =======================================================================
+  // FLOW B — POC VComply login (replace with real auth in production)
+  // POST /auth/vcomply/login   { email, password, slack_link_state? }
+  // =======================================================================
+  vcomplyLogin: async function (req, res) {
+    const email = (req.body && req.body.email) || '';
+    const password = (req.body && req.body.password) || '';
+    const slackLinkState = req.body && req.body.slack_link_state;
+
+    if (!email || !password) {
+      return res.status(400).json({ success: false, error: 'Email and password are required.' });
+    }
+
+    try {
+      const user = await UserRepository.findByEmail(email.trim());
+      if (!user) {
+        return res.status(401).json({ success: false, error: 'Invalid VComply credentials.' });
+      }
+
+      // POC only — any non-empty password is accepted. Production: verify hash.
+      req.session.vcomplyUserId = user.id;
+      req.session.vcomplyOrgId = user.org_id;
+
+      const pending = readPendingSlackLink(req);
+      if (pending && pending.teamId && pending.slackUserId) {
+        req.session.slackLinkPending = {
+          teamId: pending.teamId,
+          slackUserId: pending.slackUserId
+        };
+        const state = slackLinkState || SlackSigning.createLinkState({
+          slackUserId: pending.slackUserId,
+          slackTeamId: pending.teamId
+        });
+        return res.json({
+          success: true,
+          redirect: `/auth/slack/complete-link?slack_link_state=${encodeURIComponent(state)}`
+        });
+      }
+
+      return res.json({
+        success: true,
+        redirect: `/admin-dashboard.html?orgId=${encodeURIComponent(user.org_id)}`
+      });
+    } catch (err) {
+      console.error('[vcomplyLogin] failed:', err.message);
+      return res.status(500).json({ success: false, error: 'Login failed. Please try again.' });
+    }
+  },
+
+  // =======================================================================
+  // FLOW B — after VComply login: bind org + admin Slack id, then success UI
+  // GET /auth/slack/complete-link
+  // =======================================================================
+  completeLink: async function (req, res) {
+    const pending = readPendingSlackLink(req);
+    const vcomplyUserId = req.session && req.session.vcomplyUserId;
+    const vcomplyOrgId = req.session && req.session.vcomplyOrgId;
+
+    if (!pending || !pending.teamId || !pending.slackUserId) {
+      return res.status(400).send('No pending Slack link. Start from the button in Slack.');
+    }
+    if (!vcomplyUserId || !vcomplyOrgId) {
+      const signedState = SlackSigning.createLinkState({
+        slackUserId: pending.slackUserId,
+        slackTeamId: pending.teamId
+      });
+      return res.redirect(vcomplyLoginUrl(signedState));
+    }
+
+    try {
+      const user = await UserRepository.findById(vcomplyUserId);
+      if (!user || user.org_id !== vcomplyOrgId) {
+        return res.status(401).send('VComply session is invalid. Please log in again.');
+      }
+
+      await OrganizationRepository.authenticatePendingInstall(pending.teamId, vcomplyOrgId);
+      await UserRepository.linkSlackIdentity(vcomplyUserId, {
+        slackUserId: pending.slackUserId,
+        slackEmail: user.email
+      });
+
+      const org = await OrganizationRepository.findById(vcomplyOrgId);
+      if (req.session) delete req.session.slackLinkPending;
+
+      if (org && org.bot_access_token) {
+        fireLinkSuccessNotification({
+          botAccessToken: org.bot_access_token,
+          slackUserId: pending.slackUserId,
+          orgName: org.name
+        });
+      }
+
+      const qs = new URLSearchParams({
+        teamId: pending.teamId,
+        orgId: vcomplyOrgId,
+        userId: vcomplyUserId
+      });
+      return res.redirect(`/slack-linked.html?${qs.toString()}`);
+    } catch (err) {
+      if (err instanceof UserRepository.SlackIdentityAlreadyLinkedError
+          || err instanceof OrganizationRepository.SlackWorkspaceAlreadyLinkedError
+          || err instanceof OrganizationRepository.OrgAlreadyHasSlackError
+          || err instanceof OrganizationRepository.SlackInstallNotFoundError) {
+        return res.status(409).send(err.message);
+      }
+      console.error('[completeLink] failed:', err.message);
+      return res.status(500).send('Failed to link your Slack workspace to VComply.');
     }
   },
 
@@ -333,49 +643,141 @@ module.exports = {
   },
 
   // =======================================================================
-  // NOTIFICATIONS — send a sample "Policy Review Required" Block Kit
-  // message to a linked user, using the org's bot token.
+  // SLACK EVENTS — url_verification + app_home_opened (open app in Slack)
+  // POST /slack/events
   // =======================================================================
-  sendTestNotification: async function (req, res) {
-    const userId = req.params.userId || (req.body && req.body.userId);
-    if (!userId) {
-      return res.status(400).json({ success: false, error: 'Missing userId' });
+  slackEvents: async function (req, res) {
+    const body = req.body || {};
+
+    if (body.type === 'url_verification') {
+      return res.json({ challenge: body.challenge });
+    }
+
+    if (process.env.SLACK_SIGNING_SECRET && !SlackSigning.verifySlackRequest(req)) {
+      return res.status(401).send('Invalid Slack signature');
+    }
+
+    // Ack immediately — Slack retries if we wait on DM / views.publish.
+    res.status(200).send();
+
+    const event = body.event;
+    if (!event || event.type !== 'app_home_opened') return;
+
+    const teamId = body.team_id;
+    const slackUserId = event.user;
+    if (!teamId || !slackUserId) return;
+
+    try {
+      const org = await OrganizationRepository.findBySlackTeamId(teamId);
+      if (!org || !org.bot_access_token) return;
+
+      try {
+        await SlackService.publishAuthorizeAppHome(org.bot_access_token, slackUserId, {
+          teamId,
+          teamName: org.slack_team_name
+        });
+      } catch (homeErr) {
+        console.error('[slackEvents] App Home publish failed:', homeErr.message);
+      }
+
+      // Only prompt unlinked Slack users — already-linked members skip the DM.
+      const linked = await UserRepository.findBySlackUserId(slackUserId);
+      if (linked) return;
+
+      const dmKey = `${teamId}:${slackUserId}`;
+      if (authorizeDmSent.has(dmKey)) return;
+      authorizeDmSent.add(dmKey);
+      await SlackService.sendAuthorizeMessage(org.bot_access_token, {
+        slackUserId,
+        teamId,
+        teamName: org.slack_team_name
+      });
+    } catch (err) {
+      console.error('[slackEvents] app_home_opened failed:', err.message);
+    }
+  },
+
+  // =======================================================================
+  // NOTIFICATIONS — POST /notifications/send
+  // =======================================================================
+  sendNotification: async function (req, res) {
+    const body = req.body || {};
+    const {
+      notificationId,
+      channel = 'slack',
+      eventType,
+      organizationId,
+      userId,
+      payload = {}
+    } = body;
+
+    const EVENTS = new Set([
+      'create_responsibility',
+      'update_responsibility',
+      'complete_responsibility'
+    ]);
+
+    if (channel !== 'slack') {
+      return res.status(400).json({ success: false, error: 'Only channel "slack" is supported.' });
+    }
+    if (!EVENTS.has(eventType)) {
+      return res.status(400).json({
+        success: false,
+        error: 'eventType must be create_responsibility | update_responsibility | complete_responsibility'
+      });
+    }
+    if (!organizationId) {
+      return res.status(400).json({ success: false, error: 'organizationId is required.' });
+    }
+    if (!userId && !payload.email) {
+      return res.status(400).json({ success: false, error: 'userId or payload.email is required.' });
     }
 
     try {
-      const status = await UserRepository.getSlackStatusForUser(userId);
-      if (!status) {
-        return res.status(404).json({ success: false, error: 'User not found' });
+      const org = await OrganizationRepository.findById(organizationId);
+      if (!org) {
+        return res.status(404).json({ success: false, error: 'Organization not found.' });
       }
-      if (!status.slackLinked || !status.slackUserId) {
-        return res.status(400).json({
-          success: false,
-          error: 'This user has not linked their Slack account yet.'
-        });
-      }
-      if (!status.orgBotAccessToken) {
+      if (!org.bot_access_token || !org.slack_enabled) {
         return res.status(400).json({
           success: false,
           error: 'Slack is not active for this organization.'
         });
       }
 
-      const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:1337';
-      const blocks = SlackService.buildPolicyReviewNotification({
-        policyTitle: 'Data Retention Policy v3.2',
-        description: 'Your review and sign-off is required ahead of the upcoming compliance audit.',
-        dueDate: 'August 20, 2026',
-        actionUrl: `${appBaseUrl}/policies/data-retention-v3-2`
-      });
+      let user = userId ? await UserRepository.findById(userId) : null;
+      if (!user && payload.email) {
+        user = await UserRepository.findByEmail(payload.email);
+      }
+      if (!user) {
+        return res.status(404).json({ success: false, error: 'User not found.' });
+      }
+      if (user.org_id !== organizationId) {
+        return res.status(400).json({
+          success: false,
+          error: 'userId does not belong to organizationId.'
+        });
+      }
+      if (!user.slack_user_id) {
+        return res.status(400).json({
+          success: false,
+          error: 'This user has not linked their Slack account yet.'
+        });
+      }
 
-      await SlackService.sendBlockMessage(status.orgBotAccessToken, status.slackUserId, {
-        text: 'Policy Review Required: Data Retention Policy v3.2', // fallback/preview text
-        blocks
-      });
+      const message = SlackService.buildResponsibilityNotification(eventType, payload);
+      await SlackService.sendBlockMessage(org.bot_access_token, user.slack_user_id, message);
 
-      return res.json({ success: true, message: 'Test notification sent to Slack.' });
+      return res.json({
+        success: true,
+        notificationId: notificationId || null,
+        eventType,
+        channel: 'slack',
+        organizationId,
+        userId: user.id
+      });
     } catch (err) {
-      console.error('[sendTestNotification] failed:', err.message);
+      console.error('[sendNotification] failed:', err.message);
       return res.status(502).json({
         success: false,
         error: 'Failed to send the Slack notification. Please try again.'

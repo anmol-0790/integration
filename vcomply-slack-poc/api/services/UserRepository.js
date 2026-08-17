@@ -40,6 +40,34 @@ module.exports = {
   },
 
   /**
+   * Lookup by email (Flow B mock VComply login). Case-insensitive.
+   */
+  findByEmail: async function (email) {
+    if (!email) return null;
+    const { rows } = await pool.query(
+      `SELECT id, org_id, name, email, slack_user_id, slack_email, slack_linked_at
+       FROM users
+       WHERE lower(email) = lower($1)`,
+      [email]
+    );
+    return rows[0] || null;
+  },
+
+  /**
+   * Lookup by Slack user id — used to skip Connect DMs for already-linked users.
+   */
+  findBySlackUserId: async function (slackUserId) {
+    if (!slackUserId) return null;
+    const { rows } = await pool.query(
+      `SELECT id, org_id, name, email, slack_user_id, slack_email, slack_linked_at
+       FROM users
+       WHERE slack_user_id = $1`,
+      [slackUserId]
+    );
+    return rows[0] || null;
+  },
+
+  /**
    * PHASE 2 write path: persist the Slack identity mapping for this user.
    * Throws SlackIdentityAlreadyLinkedError if that Slack account is
    * already mapped to a different VComply user (unique constraint).

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>VComply — Successfully Linked</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 520px; margin: 80px auto; color: #1a1a2e; }
+  .card { border: 1px solid #e2e2ea; border-radius: 10px; padding: 32px; text-align: center; }
+  h1 { font-size: 22px; margin: 0 0 8px; color: #1b8a4a; }
+  p { color: #6b6b7b; font-size: 15px; line-height: 1.5; }
+  .ok { font-size: 40px; margin-bottom: 8px; }
+  .actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 18px; }
+  a.btn { display: inline-block; background: #4A154B; color: white; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; }
+  a.btn:hover { background: #3a1039; }
+  a.btn.secondary { background: #fff; color: #4A154B; border: 1px solid #4A154B; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="ok">🎉</div>
+    <h1>Successfully Linked!</h1>
+    <p>Your Slack workspace is now connected to VComply. A test compliance reminder is on its way to your Slack DMs.</p>
+    <div class="actions">
+      <a class="btn" id="openSlack" href="slack://open">Return to Slack</a>
+      <a class="btn secondary" id="dashboard" href="/admin-dashboard.html?orgId=org_001">Open VComply dashboard</a>
+    </div>
+  </div>
+<script>
+  const params = new URLSearchParams(window.location.search);
+  const teamId = params.get('teamId');
+  const orgId = params.get('orgId') || 'org_001';
+  document.getElementById('dashboard').href = `/admin-dashboard.html?orgId=${encodeURIComponent(orgId)}`;
+  if (teamId) {
+    document.getElementById('openSlack').href = `slack://open?team=${encodeURIComponent(teamId)}`;
+  }
+</script>
+</body>
+</html>

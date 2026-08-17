@@ -10,12 +10,19 @@ module.exports.routes = {
   // --- Static UI mockups (served from /public) ---------------------------
   'GET /': { view: 'redirect-to-admin' }, // optional landing, or just hit the html directly
 
-  // --- PHASE 1: Root/Admin workspace installation -------------------------
+  // --- PHASE 1 / FLOW A: Root/Admin workspace installation ---------------
   'GET /api/org/:orgId/status': 'SlackAuthController.getOrgStatus',
   'GET /api/org/:orgId/connect': 'SlackAuthController.connectOrg',
   'GET /api/org/:orgId/reconnect': 'SlackAuthController.reconnectOrg',
   'POST /api/org/:orgId/disconnect': 'SlackAuthController.disconnectOrg',
   'GET /auth/slack/admin/callback': 'SlackAuthController.adminCallback',
+
+  // --- FLOW B: Slack-first install → VComply login → bind -----------------
+  'POST /slack/events': 'SlackAuthController.slackEvents',
+  'GET /auth/slack/send-connect': 'SlackAuthController.sendConnectPrompt',
+  'GET /auth/slack/link-account': 'SlackAuthController.linkAccount',
+  'POST /auth/vcomply/login': 'SlackAuthController.vcomplyLogin',
+  'GET /auth/slack/complete-link': 'SlackAuthController.completeLink',
 
   // --- PHASE 2: Regular user identity mapping ------------------------------
   'GET /api/user/:userId/status': 'SlackAuthController.getUserStatus',
@@ -25,5 +32,5 @@ module.exports.routes = {
   'GET /auth/slack/user/callback': 'SlackAuthController.userCallback',
 
   // --- Notifications ---------------------------------------------------------
-  'POST /api/user/:userId/notification': 'SlackAuthController.sendTestNotification'
+  'POST /notifications/send': 'SlackAuthController.sendNotification'
 };

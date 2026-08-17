@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>VComply — Sign in</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 420px; margin: 80px auto; color: #1a1a2e; }
+  .card { border: 1px solid #e2e2ea; border-radius: 10px; padding: 28px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: #6b6b7b; margin: 0 0 20px; font-size: 14px; }
+  .banner { background: #f3eef8; color: #4A154B; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 18px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #d6d6e0; border-radius: 6px; font-size: 14px; }
+  button { width: 100%; margin-top: 18px; background: #4A154B; color: white; border: none; padding: 11px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #3a1039; }
+  button:disabled { background: #c9c9d4; cursor: not-allowed; }
+  .error { color: #a13b3b; font-size: 13px; margin-top: 12px; min-height: 18px; }
+  .hint { color: #6b6b7b; font-size: 12px; margin-top: 14px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign in to VComply</h1>
+    <p class="sub">Authenticate to finish linking your Slack workspace.</p>
+    <div id="slackBanner" class="banner" style="display:none;">
+      You’re connecting Slack. Sign in with your VComply admin account to bind this workspace.
+    </div>
+    <form id="loginForm">
+      <label for="email">Work email</label>
+      <input id="email" name="email" type="email" autocomplete="username" value="anmol@acme.com" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Any password (POC)" required>
+      <button id="submitBtn" type="submit">Sign in</button>
+      <p id="error" class="error"></p>
+      <p class="hint">POC login: use <strong>anmol@acme.com</strong> (org_001 / user_101). Any non-empty password is accepted.</p>
+    </form>
+  </div>
+
+<script>
+  const params = new URLSearchParams(window.location.search);
+  const slackLinkState = params.get('slack_link_state') || '';
+  if (slackLinkState) {
+    document.getElementById('slackBanner').style.display = 'block';
+  }
+
+  const form = document.getElementById('loginForm');
+  const errorEl = document.getElementById('error');
+  const submitBtn = document.getElementById('submitBtn');
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    errorEl.textContent = '';
+    submitBtn.disabled = true;
+    try {
+      const res = await fetch('/auth/vcomply/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: document.getElementById('email').value,
+          password: document.getElementById('password').value,
+          slack_link_state: slackLinkState || undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        errorEl.textContent = data.error || 'Sign in failed.';
+        return;
+      }
+      window.location.href = data.redirect;
+    } catch (err) {
+      errorEl.textContent = 'Network error. Please try again.';
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

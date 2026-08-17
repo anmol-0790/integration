@@ -85,7 +85,9 @@ module.exports = {
     return {
       botAccessToken: resp.data.access_token,   // xoxb-...
       teamId: resp.data.team.id,
-      teamName: resp.data.team.name
+      teamName: resp.data.team.name,
+      installerUserId: (resp.data.authed_user && resp.data.authed_user.id) || null,
+      appId: resp.data.app_id || null
     };
   },
 
@@ -208,11 +210,230 @@ module.exports = {
     return resp.data;
   },
 
+  buildLinkAccountUrl: function (teamId, slackUserId) {
+    return `${APP_BASE_URL}/auth/slack/link-account?team_id=${encodeURIComponent(teamId)}&user_id=${encodeURIComponent(slackUserId)}`;
+  },
+
   /**
-   * Builds a Block Kit payload for a realistic VComply compliance
-   * notification: a "Policy Review Required" card with title,
-   * description, a due-date field, and a primary button deep-linking
-   * back into the app.
+   * DM the installer the Connect & Authenticate card immediately after
+   * they install (or open) the app in Slack.
+   */
+  sendAuthorizeMessage: async function (botAccessToken, { slackUserId, teamId, teamName }) {
+    if (!botAccessToken || !slackUserId || !teamId) {
+      throw new Error('sendAuthorizeMessage requires botAccessToken, slackUserId, and teamId');
+    }
+    const linkAccountUrl = this.buildLinkAccountUrl(teamId, slackUserId);
+    const blocks = this.buildConnectWelcomeMessage({ teamName, linkAccountUrl });
+    return this.sendBlockMessage(botAccessToken, slackUserId, {
+      text: 'Connect & Authenticate with VComply to finish setting up this Slack integration.',
+      blocks
+    });
+  },
+
+  /**
+   * Publish the same authorize card on App Home so it is visible when
+   * the user opens the VComply app inside Slack.
+   */
+  publishAuthorizeAppHome: async function (botAccessToken, slackUserId, { teamId, teamName }) {
+    if (!botAccessToken || !slackUserId || !teamId) {
+      throw new Error('publishAuthorizeAppHome requires botAccessToken, slackUserId, and teamId');
+    }
+    const linkAccountUrl = this.buildLinkAccountUrl(teamId, slackUserId);
+    const blocks = this.buildConnectWelcomeMessage({ teamName, linkAccountUrl });
+    const resp = await axios.post(
+      'https://slack.com/api/views.publish',
+      {
+        user_id: slackUserId,
+        view: { type: 'home', blocks }
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${botAccessToken}`,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+    if (!resp.data.ok) {
+      throw new Error(`views.publish failed: ${resp.data.error}`);
+    }
+    return resp.data;
+  },
+
+  /**
+   * FLOW B first message: welcome DM after a Slack-first install, with
+   * a primary button that sends the installer back to VComply to log in
+   * and bind this workspace.
+   */
+  buildConnectWelcomeMessage: function ({ teamName, linkAccountUrl }) {
+    const workspace = teamName ? ` in *${teamName}*` : '';
+    return [
+      {
+        type: 'header',
+        text: { type: 'plain_text', text: '👋 Welcome to VComply', emoji: true }
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `Thanks for installing VComply${workspace}.\n\nThis Slack workspace is not linked to a VComply organization yet. An admin needs to sign in once to finish setup.`
+        }
+      },
+      {
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            text: { type: 'plain_text', text: 'Connect & Authenticate with VComply', emoji: true },
+            style: 'primary',
+            url: linkAccountUrl,
+            action_id: 'vcomply_connect_authenticate_click'
+          }
+        ]
+      },
+      {
+        type: 'context',
+        elements: [
+          { type: 'mrkdwn', text: 'Sent from VComply Compliance Platform' }
+        ]
+      }
+    ];
+  },
+
+  /**
+   * Escape user-controlled text for Slack mrkdwn.
+   * https://api.slack.com/reference/surfaces/formatting#escaping
+   */
+  escapeMrkdwn: function (value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  },
+
+  /**
+   * Responsibility notification Block Kit.
+   * Same content as the VComply email; structured for Slack (fields + CTAs),
+   * not a literal email paste.
+   */
+  buildResponsibilityNotification: function (eventType, payload = {}) {
+    const p = payload || {};
+    const esc = this.escapeMrkdwn.bind(this);
+
+    const EVENTS = {
+      create_responsibility: {
+        header: 'New responsibility',
+        verb: 'has entrusted you with a new responsibility.',
+        primary: 'Start',
+        preview: 'New responsibility assigned'
+      },
+      update_responsibility: {
+        header: 'Responsibility updated',
+        verb: 'has updated a responsibility assigned to you.',
+        primary: 'Review changes',
+        preview: 'Responsibility updated'
+      },
+      complete_responsibility: {
+        header: 'Responsibility completed',
+        verb: 'has marked a responsibility as complete.',
+        primary: 'View details',
+        preview: 'Responsibility completed'
+      }
+    };
+
+    const meta = EVENTS[eventType];
+    if (!meta) {
+      throw new Error(`Unsupported responsibility eventType: ${eventType}`);
+    }
+
+    const deepLink = typeof p.deepLink === 'string' && /^https?:\/\//i.test(p.deepLink)
+      ? p.deepLink
+      : null;
+
+    const cid = p.controlId ? `[CID - ${esc(p.controlId)}]` : null;
+    const name = esc(p.responsibilityName || 'Untitled responsibility');
+    const title = cid ? `${cid} ${name}` : name;
+    const titleText = deepLink ? `<${deepLink}|${title}>` : `*${title}*`;
+
+    const assignee = esc(p.assigneeName || 'there');
+    const member = esc(p.memberName || 'A teammate');
+    const windowText = [p.windowStartDate, p.windowEndDate]
+      .filter(Boolean)
+      .map(esc)
+      .join(' to ');
+
+    const fields = [];
+    if (p.frequency) {
+      fields.push({ type: 'mrkdwn', text: `*Frequency*\n_${esc(p.frequency)}_` });
+    }
+    if (p.dueDate) {
+      fields.push({ type: 'mrkdwn', text: `*Due date*\n_${esc(p.dueDate)}_` });
+    }
+    if (windowText) {
+      fields.push({ type: 'mrkdwn', text: `*Completion window*\n_${windowText}_` });
+    }
+    if (p.entity) {
+      fields.push({ type: 'mrkdwn', text: `*Responsibility Center*\n_${esc(p.entity)}_` });
+    }
+
+    const blocks = [
+      {
+        type: 'header',
+        text: { type: 'plain_text', text: meta.header, emoji: true }
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `Hello *${assignee}*,\n*${member}* ${meta.verb}`
+        }
+      },
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `*Responsibility name*\n${titleText}`
+        }
+      }
+    ];
+
+    if (fields.length) {
+      blocks.push({ type: 'section', fields });
+    }
+
+    if (deepLink) {
+      blocks.push({
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            text: { type: 'plain_text', text: meta.primary, emoji: true },
+            style: 'primary',
+            url: deepLink,
+            action_id: 'vcomply_responsibility_primary'
+          },
+          {
+            type: 'button',
+            text: { type: 'plain_text', text: 'View More Info', emoji: true },
+            url: deepLink,
+            action_id: 'vcomply_responsibility_more'
+          }
+        ]
+      });
+    }
+
+    blocks.push({
+      type: 'context',
+      elements: [{ type: 'mrkdwn', text: 'VComply' }]
+    });
+
+    return {
+      text: `${meta.preview}: ${p.responsibilityName || 'Responsibility'}`,
+      blocks
+    };
+  },
+
+  /**
+   * Compact Block Kit card used by Flow B link-success proof DM.
    */
   buildPolicyReviewNotification: function ({ policyTitle, description, dueDate, actionUrl }) {
     return [

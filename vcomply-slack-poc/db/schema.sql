@@ -9,6 +9,9 @@
 -- Design notes:
 --   - `organizations` holds the ROOT/ADMIN Slack install state — one row
 --     per VComply org, one bot_access_token shared by everyone in it.
+--   - `is_authenticated` distinguishes a real VComply org (TRUE, including
+--     Flow A installs) from a Slack-first pending placeholder (FALSE)
+--     created when the app is installed from Slack before anyone logs in.
 --   - `users` is assumed to already exist in the real VComply schema;
 --     this migration ADDS the three Slack identity columns to it rather
 --     than creating a separate mapping table, per the per-user link
@@ -29,6 +32,7 @@ CREATE TABLE IF NOT EXISTS organizations (
   id                          VARCHAR(64)  PRIMARY KEY,
   name                        VARCHAR(255) NOT NULL,
   slack_enabled               BOOLEAN      NOT NULL DEFAULT FALSE,
+  is_authenticated            BOOLEAN      NOT NULL DEFAULT TRUE,  -- FALSE = Slack-first pending
   slack_team_id               VARCHAR(32)  UNIQUE,
   slack_team_name             VARCHAR(255),
   bot_access_token            TEXT,                 -- xoxb-... (encrypt at rest in prod)
@@ -37,6 +41,10 @@ CREATE TABLE IF NOT EXISTS organizations (
   created_at                  TIMESTAMPTZ  NOT NULL DEFAULT now(),
   updated_at                  TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- Idempotent for databases created before Flow B: existing VComply orgs
+-- default to authenticated so Flow A is unchanged.
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_authenticated BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- -------------------------------------------------------------------------
 -- users — assumed to already exist in the real VComply DB. Created here

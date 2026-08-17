@@ -132,9 +132,29 @@
     notifyResult.textContent = 'Sending...';
 
     try {
-      const res = await fetch(`/api/user/${userId}/notification`, {
+      const res = await fetch('/notifications/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notificationId: `ui-create-${Date.now()}`,
+          channel: 'slack',
+          eventType: 'create_responsibility',
+          organizationId: 'org_001',
+          userId,
+          payload: {
+            email: 'anmol@acme.com',
+            assigneeName: 'Key Admin - Mark Simpson',
+            memberName: 'Key Admin - Mark Simpson',
+            controlId: '26080040',
+            responsibilityName: 'bc visibility - DD',
+            frequency: 'Daily by 11:30 PM',
+            dueDate: '12th August, 2026 by 08:30 PM',
+            windowStartDate: '12th August, 2026',
+            windowEndDate: '13th August, 2026',
+            entity: 'Andhra Pradesh (Amaravati)',
+            deepLink: 'https://app.v-comply.com/compliance/responsibilities/1'
+          }
+        })
       });
       const data = await res.json();
 

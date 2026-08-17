@@ -21,7 +21,12 @@ const SlackAuthController = require('./api/controllers/SlackAuthController');
 
 const app = express();
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  }
+}));
+app.use(express.urlencoded({ extended: false }));
 
 app.use(session({
   secret: 'poc-secret-change-me',
@@ -31,12 +36,19 @@ app.use(session({
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-// --- PHASE 1: Root/Admin routes ------------------------------------------
+// --- PHASE 1 / FLOW A: Root/Admin routes ---------------------------------
 app.get('/api/org/:orgId/status', SlackAuthController.getOrgStatus);
 app.get('/api/org/:orgId/connect', SlackAuthController.connectOrg);
 app.get('/api/org/:orgId/reconnect', SlackAuthController.reconnectOrg);
 app.post('/api/org/:orgId/disconnect', SlackAuthController.disconnectOrg);
 app.get('/auth/slack/admin/callback', SlackAuthController.adminCallback);
+
+// --- FLOW B: Slack-first install → VComply login → bind ------------------
+app.post('/slack/events', SlackAuthController.slackEvents);
+app.get('/auth/slack/send-connect', SlackAuthController.sendConnectPrompt);
+app.get('/auth/slack/link-account', SlackAuthController.linkAccount);
+app.post('/auth/vcomply/login', SlackAuthController.vcomplyLogin);
+app.get('/auth/slack/complete-link', SlackAuthController.completeLink);
 
 // --- PHASE 2: Regular user routes ----------------------------------------
 app.get('/api/user/:userId/status', SlackAuthController.getUserStatus);
@@ -46,11 +58,12 @@ app.post('/api/user/:userId/disconnect', SlackAuthController.disconnectUser);
 app.get('/auth/slack/user/callback', SlackAuthController.userCallback);
 
 // --- Notifications ---------------------------------------------------------
-app.post('/api/user/:userId/notification', SlackAuthController.sendTestNotification);
+app.post('/notifications/send', SlackAuthController.sendNotification);
 
 const PORT = process.env.PORT || 1337;
 app.listen(PORT, () => {
   console.log(`VComply Slack OAuth POC running at http://localhost:${PORT}`);
   console.log(`  Admin dashboard:  http://localhost:${PORT}/admin-dashboard.html?orgId=org_001`);
   console.log(`  User profile:     http://localhost:${PORT}/user-profile.html?userId=user_101`);
+  console.log(`  Flow B login:     http://localhost:${PORT}/vcomply-login.html`);
 });

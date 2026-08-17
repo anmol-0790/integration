@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>VComply — Slack app installed</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 520px; margin: 80px auto; color: #1a1a2e; }
+  .card { border: 1px solid #e2e2ea; border-radius: 10px; padding: 32px; text-align: center; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { color: #6b6b7b; font-size: 15px; line-height: 1.5; }
+  .ok { font-size: 40px; margin-bottom: 8px; }
+  a.btn { display: inline-block; margin-top: 8px; background: #4A154B; color: white; text-decoration: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; }
+  a.btn:hover { background: #3a1039; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="ok">✓</div>
+    <h1>VComply installed in Slack</h1>
+    <p id="message">Check your Slack DMs for the next step. Tap <strong>Connect &amp; Authenticate with VComply</strong> to link this workspace.</p>
+    <p id="team" style="font-size:13px;"></p>
+    <a class="btn" id="openSlack" href="slack://open">Open Slack</a>
+  </div>
+<script>
+  const params = new URLSearchParams(window.location.search);
+  const team = params.get('team');
+  const teamId = params.get('teamId');
+  const pending = params.get('pending') !== 'false';
+  if (team) document.getElementById('team').textContent = `Workspace: ${team}`;
+  if (!pending) {
+    document.getElementById('message').innerHTML = 'This workspace is already linked to VComply. You can return to Slack.';
+  }
+  if (teamId) document.getElementById('openSlack').href = `slack://open?team=${encodeURIComponent(teamId)}`;
+</script>
+</body>
+</html>
